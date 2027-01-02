@@ -588,6 +588,40 @@ static void hci_cmd_sync_cancel_serialization_test(struct kunit *test)
 	kfree_skb(rsp_skb);
 }
 
+struct hci_sync_kunit_evt_work {
+	struct work_struct work;
+	struct hci_dev *hdev;
+	struct sk_buff *skb;
+};
+
+static void hci_sync_kunit_evt_fn(struct work_struct *work)
+{
+	struct hci_sync_kunit_evt_work *ew =
+		container_of(work, struct hci_sync_kunit_evt_work, work);
+
+	hci_event_packet(ew->hdev, ew->skb);
+}
+
+/*
+ * Production runs hci_rx_work() and hci_cmd_work() on the ordered
+ * hdev->workqueue. Deliver synthetic events through the same ordered queue so
+ * an already-queued cmd_work cannot race between handle_cmd_cnt_and_timer()
+ * and hci_req_cmd_complete().
+ */
+static void hci_sync_kunit_deliver_evt(struct hci_dev *hdev,
+				       struct sk_buff *skb)
+{
+	struct hci_sync_kunit_evt_work ew = {
+		.hdev = hdev,
+		.skb = skb,
+	};
+
+	INIT_WORK_ONSTACK(&ew.work, hci_sync_kunit_evt_fn);
+	queue_work(hdev->workqueue, &ew.work);
+	flush_work(&ew.work);
+	destroy_work_on_stack(&ew.work);
+}
+
 static struct sk_buff *hci_sync_kunit_alloc_cc_evt(struct kunit *test,
 						   u16 opcode, u8 status)
 {
@@ -736,7 +770,8 @@ static void hci_cmd_sync_suspend_cancel_then_send_test(struct kunit *test)
 	seq_b = hci_sync_kunit_arm_req(test, hdev, 0xfc02, 0, NULL);
 	KUNIT_EXPECT_NE(test, seq_b, seq_a);
 
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc01, 0x11));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc01, 0x11));
 	/* A's CMD_COMPLETE restores cmd_cnt=1 and kicks cmd_work to send B. */
 	flush_work(&hdev->cmd_work);
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_PEND);
@@ -749,7 +784,8 @@ static void hci_cmd_sync_suspend_cancel_then_send_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hci_dev_test_flag(hdev, HCI_CMD_PENDING));
 
 	/* Complete B with its own response. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc02, 0x22));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc02, 0x22));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	KUNIT_EXPECT_EQ(test, hdev->req_result, 0x22U);
 	KUNIT_EXPECT_NOT_NULL(test, hdev->req_rsp);
@@ -775,13 +811,15 @@ static void hci_cmd_sync_suspend_cancel_then_send_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&dummy_sk->sk_refcnt), 1U);
 
 	/* C's late CMD_COMPLETE must not clear HCI_CMD_PENDING or complete D. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc03, 0x33));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc03, 0x33));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_PEND);
 	KUNIT_EXPECT_TRUE(test, hci_dev_test_flag(hdev, HCI_CMD_PENDING));
 	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
 
 	/* D's valid CMD_COMPLETE completes D cleanly. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc04, 0x44));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc04, 0x44));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	KUNIT_EXPECT_EQ(test, hdev->req_result, 0x44U);
 	KUNIT_EXPECT_NOT_NULL(test, hdev->req_rsp);
@@ -820,9 +858,12 @@ static void hci_cmd_sync_cancelled_unsent_event_cmd_test(struct kunit *test)
 
 	/* Queue active command B behind stale unsent A, then release cmd_cnt. */
 	seq_b = hci_sync_kunit_arm_req(test, hdev, 0xfc05, 0, NULL);
+	flush_work(&hdev->cmd_work);
 	atomic_set(&hdev->cmd_cnt, 1);
 	queue_work(hdev->workqueue, &hdev->cmd_work);
-	flush_workqueue(hdev->workqueue);
+	/* First run drops cancelled A and re-queues cmd_work; second sends B. */
+	flush_work(&hdev->cmd_work);
+	flush_work(&hdev->cmd_work);
 
 	/* A must never hit hdev->send(); its sk ref must be dropped; B must be sent. */
 	KUNIT_EXPECT_EQ(test, priv->send_calls, 1U);
@@ -834,7 +875,8 @@ static void hci_cmd_sync_cancelled_unsent_event_cmd_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, hci_dev_test_flag(hdev, HCI_CMD_PENDING));
 
 	/* B's CMD_COMPLETE must succeed cleanly. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc05, 0x55));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc05, 0x55));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	KUNIT_EXPECT_EQ(test, hdev->req_result, 0x55U);
 	KUNIT_EXPECT_NOT_NULL(test, hdev->req_rsp);
@@ -878,7 +920,8 @@ static void hci_cmd_sync_nop_event_wait_seq_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, seq_b, 2U);
 
 	/* Event matching A's stale req_skb must be rejected for B and drop A's req_skb. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_le_ext_adv_evt(test));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_le_ext_adv_evt(test));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_PEND);
 	KUNIT_EXPECT_EQ(test, hdev->req_seq, seq_b);
 	KUNIT_EXPECT_NULL(test, hdev->req_skb);
@@ -891,7 +934,8 @@ static void hci_cmd_sync_nop_event_wait_seq_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, hdev->req_skb);
 	KUNIT_EXPECT_EQ(test, hci_skb_req_seq(hdev->req_skb), seq_b);
 
-	hci_event_packet(hdev, hci_sync_kunit_alloc_le_ext_adv_evt(test));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_le_ext_adv_evt(test));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	KUNIT_EXPECT_EQ(test, hdev->req_seq, 0U);
 	KUNIT_EXPECT_NULL(test, hdev->req_skb);
@@ -949,7 +993,8 @@ static void hci_cmd_sync_smp_send_vs_exit_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->last_sent_opcode, (u16)0xfc07);
 	KUNIT_ASSERT_NOT_NULL(test, hdev->req_skb);
 	KUNIT_EXPECT_EQ(test, hci_skb_req_seq(hdev->req_skb), seq_b);
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc07, 0x00));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc07, 0x00));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	kfree_skb(hdev->req_rsp);
 	hdev->req_rsp = NULL;
@@ -1036,14 +1081,16 @@ static void hci_cmd_sync_non_sync_cmd_does_not_complete_event_wait_test(struct k
 	KUNIT_EXPECT_EQ(test, hci_skb_opcode(hdev->req_skb), (u16)HCI_OP_INQUIRY);
 	KUNIT_EXPECT_EQ(test, hci_skb_req_seq(hdev->req_skb), seq_b);
 
-	hci_event_packet(hdev, hci_sync_kunit_alloc_cc_evt(test, 0xfc0a, 0x00));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_cc_evt(test, 0xfc0a, 0x00));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_PEND);
 	KUNIT_EXPECT_EQ(test, hdev->req_seq, seq_b);
 	KUNIT_EXPECT_NULL(test, hdev->req_rsp);
 	KUNIT_ASSERT_NOT_NULL(test, hdev->req_skb);
 
 	/* Now deliver the actual Inquiry Complete event for B. */
-	hci_event_packet(hdev, hci_sync_kunit_alloc_inq_complete_evt(test));
+	hci_sync_kunit_deliver_evt(hdev,
+				   hci_sync_kunit_alloc_inq_complete_evt(test));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(hdev->req_status), (u32)HCI_REQ_DONE);
 	KUNIT_EXPECT_EQ(test, hdev->req_seq, 0U);
 	KUNIT_EXPECT_NULL(test, hdev->req_skb);
