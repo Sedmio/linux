@@ -281,16 +281,28 @@ static void apple_sart_unregister_provider(void *data)
 	mutex_unlock(&apple_sart_providers_lock);
 }
 
+static int apple_sart_add_provider_cleanup(struct device *dev,
+					   struct apple_sart *sart)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sart_add_provider_cleanup, dev, sart);
+	return devm_add_action(dev, apple_sart_unregister_provider, sart);
+}
+
 static int apple_sart_register_provider(struct device *dev,
 					struct apple_sart *sart)
 {
+	int ret;
+
 	INIT_LIST_HEAD(&sart->provider_node);
+	ret = apple_sart_add_provider_cleanup(dev, sart);
+	if (ret)
+		return ret;
+
 	mutex_lock(&apple_sart_providers_lock);
 	list_add_tail(&sart->provider_node, &apple_sart_providers);
 	mutex_unlock(&apple_sart_providers_lock);
 
-	return devm_add_action_or_reset(dev, apple_sart_unregister_provider,
-					sart);
+	return 0;
 }
 
 static int apple_sart_probe(struct platform_device *pdev)

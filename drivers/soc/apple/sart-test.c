@@ -1491,6 +1491,70 @@ static void sart_test_devlink_consumer_autoremove(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
 }
 
+struct sart_reg_order_ctx {
+	struct platform_device *supplier;
+	struct platform_device *consumer;
+	bool observed_unpublished;
+	int lookup_ret;
+};
+
+static int sart_test_fail_provider_cleanup(struct device *dev,
+					   struct apple_sart *sart)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct sart_reg_order_ctx *ctx = test->priv;
+	struct apple_sart *found;
+
+	ctx->observed_unpublished = list_empty(&sart->provider_node);
+	found = apple_sart_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+	ctx->lookup_ret = PTR_ERR_OR_ZERO(found);
+	return -ENOMEM;
+}
+
+static void sart_test_register_provider_cleanup_before_publish(struct kunit *test)
+{
+	struct sart_reg_order_ctx *ctx;
+	struct apple_sart *sart, *found;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	sart = kunit_kzalloc(test, sizeof(*sart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sart);
+
+	ctx->supplier = platform_device_register_simple("apple-sart-kunit-order-sup",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->supplier));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_pdev_unregister,
+						  ctx->supplier));
+
+	ctx->consumer = platform_device_register_simple("apple-sart-kunit-order-con",
+							PLATFORM_DEVID_NONE, NULL, 0);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(ctx->consumer));
+	KUNIT_ASSERT_EQ(test, 0,
+			kunit_add_action_or_reset(test, sart_test_pdev_unregister,
+						  ctx->consumer));
+
+	sart->dev = &ctx->supplier->dev;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_sart_add_provider_cleanup,
+				   sart_test_fail_provider_cleanup);
+
+	/*
+	 * Cleanup registration runs before list publication, so a failing
+	 * devm_add_action() leaves sart invisible to concurrent consumers.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			apple_sart_register_provider(&ctx->supplier->dev, sart),
+			-ENOMEM);
+	KUNIT_EXPECT_TRUE(test, ctx->observed_unpublished);
+	KUNIT_EXPECT_EQ(test, ctx->lookup_ret, -EPROBE_DEFER);
+	KUNIT_EXPECT_TRUE(test, list_empty(&sart->provider_node));
+	found = apple_sart_get_from_pdev(&ctx->consumer->dev, ctx->supplier);
+	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(found), -EPROBE_DEFER);
+	KUNIT_EXPECT_TRUE(test, list_empty(&ctx->supplier->dev.links.consumers));
+}
+
 struct sart_write_log {
 	unsigned int offsets[64];
 	u32 vals[64];
@@ -1608,6 +1672,7 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE(sart_test_of_match),
 	KUNIT_CASE(sart_test_get_no_phandle),
 	KUNIT_CASE(sart_test_devlink_consumer_autoremove),
+	KUNIT_CASE(sart_test_register_provider_cleanup_before_publish),
 #ifdef CONFIG_SUSPEND
 	KUNIT_CASE_PARAM(sart_test_suspend_not_firmware, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_suspend_resume, sart_test_ver_gen_params),
