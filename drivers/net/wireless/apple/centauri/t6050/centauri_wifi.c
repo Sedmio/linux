@@ -3530,10 +3530,10 @@ bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
 	return armed;
 }
 
-/* Whether Alpha left an event for a sleeping host, whose link worker is stopped. */
+/* Whether Alpha left a control event or RX frame for a sleeping host. */
 bool centauri_t6050_wifi_event_pending(struct centauri_t6050 *c)
 {
-	return c->wifi && control_pending(c->wifi);
+	return c->wifi && (control_pending(c->wifi) || data_rx_pending(c->wifi));
 }
 
 bool centauri_t6050_wifi_stalled(struct centauri_t6050 *c)
@@ -3627,6 +3627,11 @@ static int alpha_host_power_send(struct centauri_t6050_wifi *wifi, bool asleep,
 				 u8 event_count)
 {
 	static const u8 sleep_events[] = { 24, 26, 27, 15, 51, 8, 9, 10, 84 };
+	static const u8 sleep_events_any[] = {
+		79, 83, 3, 4, 33, 24, 26, 27, 15, 51, 8, 9, 10, 84,
+	};
+	const u8 *ev_list;
+	size_t ev_count;
 	u8 payload[3 + 5 + 4 + 1 + CEN_HOST_EVENTS_FULL] = {};
 	u8 events[1 + CEN_HOST_EVENTS_FULL] = {};
 	u8 sleep_option = 1;
@@ -3645,8 +3650,15 @@ static int alpha_host_power_send(struct centauri_t6050_wifi *wifi, bool asleep,
 		put_unaligned_le16(state, payload);
 		payload[2] = hint;
 		append_tlv(payload, &size, 303, &sleep_option, sizeof(sleep_option));
-		events[0] = ARRAY_SIZE(sleep_events);
-		memcpy(events + 1, sleep_events, sizeof(sleep_events));
+		if (wifi->connected && wifi->pm_wowlan_armed) {
+			ev_list = sleep_events_any;
+			ev_count = ARRAY_SIZE(sleep_events_any);
+		} else {
+			ev_list = sleep_events;
+			ev_count = ARRAY_SIZE(sleep_events);
+		}
+		events[0] = ev_count;
+		memcpy(events + 1, ev_list, ev_count);
 	} else {
 		events[0] = event_count;
 		for (i = 0; i < event_count; i++)

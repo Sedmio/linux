@@ -141,8 +141,13 @@ static void usleep_range(int a, int b) { (void)a; (void)b; jiffies += 100; }
 static unsigned int readl(void *address)
 { (void)address; reads++; return transport_mode == LOST ? 0 : 2; }
 static void writel(unsigned int value, void *address) { (void)value; (void)address; doorbells++; }
+static bool mock_data_rx_pending;
 static u16 index_read(struct centauri_t6050_wifi *wifi, int array, int index)
-{ assert(wifi->lock); (void)array; (void)index; index_reads++; return consumer; }
+{
+    if (index == 207)
+        return array == 0 && mock_data_rx_pending ? 1 : 0;
+    assert(wifi->lock); (void)array; (void)index; index_reads++; return consumer;
+}
 static void index_write(struct centauri_t6050_wifi *wifi, int array, int index, u16 value)
 { assert(wifi->lock); (void)array; (void)index; (void)value;
   if (submission_probe) assert(*submission_probe);
@@ -315,6 +320,7 @@ static void reset(void)
     pm_suspend_target_state = PM_SUSPEND_ON;
     armed_irqs = wake_events = recoveries = 0;
     may_wakeup = awake_path = false;
+    mock_data_rx_pending = false;
     doorbells = drains = notifications = consumer = tx_drain_rounds = info_logs = 0;
     reads = index_reads = reports = applies = fault_reports = 0;
     wiphy_held = fail_firmware_report = consume_commands = false;
@@ -550,6 +556,7 @@ static void test_armed_s2idle(void)
     s2idle(true);
     assert(centauri_t6050_suspend(&pdev.dev) == 0);
     assert(wifi.host_sleep_sent && host_state_sent() == 1);
+    assert(last_cmd6_tlv280_count == 14);
     assert(!wifi.transport_sleep_sent && armed_irqs == 7 && awake_path && !wake_events);
     /* The transport is paused, but an event from the firmware still ends the sleep. */
     centauri_t6050_alpha_irq(0, &control);
@@ -565,6 +572,13 @@ static void test_armed_s2idle(void)
     s2idle(true);
     window[2 * RING_SPAN + 15] = 4;
     wifi.rx_head[3] = 1;
+    assert(centauri_t6050_suspend(&pdev.dev) == -EBUSY);
+    assert(!armed_irqs && host_state_sent() == 0 && !wifi.transport_paused);
+
+    /* A data RX frame that arrived before the MSIs were armed refuses the sleep. */
+    s2idle(true);
+    wifi.data_rings_open = BIT(4);
+    mock_data_rx_pending = true;
     assert(centauri_t6050_suspend(&pdev.dev) == -EBUSY);
     assert(!armed_irqs && host_state_sent() == 0 && !wifi.transport_paused);
 
@@ -822,7 +836,7 @@ def main():
              "centauri_t6050_wifi_mark_failed", "centauri_t6050_wifi_pm_complete",
              "alpha_host_power_send", "alpha_host_power", "country_set",
              "alpha_resume_locked", "wifi_regulatory", "wifi_suspend",
-             "control_pending", "refill_ready", "refill_pending",
+             "control_pending", "data_rx_pending", "refill_ready", "refill_pending",
              "centauri_t6050_alpha_irq",
              "centauri_t6050_wifi_event_pending", "data_tx_open", "ps_restart",
              "alpha_suspend",
@@ -909,6 +923,10 @@ static int call_registered_resume(struct wiphy *wiphy)
          "if (READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event",
          "if (!wifi->transport_paused && READ_ONCE(c->alpha_irq_wake))\n\t\tpm_wakeup_hard_event"),
         ("s2idle-early-event-lost", "!ret && centauri_t6050_wifi_event_pending(c)", "false"),
+        ("s2idle-early-data-rx-lost", "control_pending(c->wifi) || data_rx_pending(c->wifi)",
+         "control_pending(c->wifi) || (false && data_rx_pending(c->wifi))"),
+        ("wowlan-any-drops-wake-events", "if (wifi->connected && wifi->pm_wowlan_armed) {",
+         "if (false && wifi->connected && wifi->pm_wowlan_armed) {"),
         ("s2idle-stale-done-flag", "slot != READ_ONCE(wifi->rx_head[ring]) &&", "true &&"),
         ("s2idle-refused-host-sleep",
          "s2idle without WoWLAN\\n\",\n\t\t\t ret);\n\t\treturn 0;",
@@ -932,6 +950,8 @@ static int call_registered_resume(struct wiphy *wiphy)
         's2idle-transport-sleep': 'wifi->lock && !asleep',
         's2idle-paused-event-lost': 'wake_events == 1',
         's2idle-early-event-lost': 'centauri_t6050_suspend(&pdev.dev) == -EBUSY',
+        's2idle-early-data-rx-lost': 'centauri_t6050_suspend(&pdev.dev) == -EBUSY',
+        'wowlan-any-drops-wake-events': 'last_cmd6_tlv280_count == 14',
         's2idle-stale-done-flag': 'centauri_t6050_suspend(&pdev.dev) == 0',
         's2idle-refused-host-sleep': 'centauri_t6050_suspend(&pdev.dev) == 0',
         's2idle-failed-wake-kept': 'recoveries == 1',
