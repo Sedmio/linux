@@ -1164,6 +1164,39 @@ static void apple_rtkit_crashlog_late(struct work_struct *work)
 	apple_rtkit_crashlog_dump(rtk, bfr, rtk->crashlog_buffer.size);
 }
 
+static void apple_rtkit_abort_ioreport(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_ABORTED;
+		complete(&rtk->ioreport_completion);
+	}
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+}
+
+static void apple_rtkit_drain_ioreport(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	rtk->ioreport_quiescing = true;
+	if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_ABORTED;
+		complete(&rtk->ioreport_completion);
+	}
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+
+	mutex_lock(&rtk->ioreport_lock);
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+	rtk->ioreport_quiescing = false;
+	reinit_completion(&rtk->ioreport_completion);
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+	mutex_unlock(&rtk->ioreport_lock);
+}
+
 static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
@@ -1290,7 +1323,8 @@ crashed:
 	if (!rtk->crashed) {
 		if (READ_ONCE(rtk->ans_hold))
 			apple_rtkit_ans_fail(rtk, -EIO);
-		rtk->crashed = true;
+		WRITE_ONCE(rtk->crashed, true);
+		apple_rtkit_abort_ioreport(rtk);
 		apple_sleep_coproc_crashed(rtk->dev);
 		if (rtk->ops->crashed)
 			rtk->ops->crashed(rtk->cookie, bfr, bfr ? rtk->crashlog_buffer.size : 0);
@@ -1310,7 +1344,7 @@ static void apple_rtkit_ioreport_sample_rx(struct apple_rtkit *rtk)
 	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
 	switch (rtk->ioreport_state) {
 	case APPLE_RTKIT_IOREPORT_WAITING:
-		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_DONE;
 		complete(&rtk->ioreport_completion);
 		break;
 	case APPLE_RTKIT_IOREPORT_TIMED_OUT:
@@ -1318,6 +1352,8 @@ static void apple_rtkit_ioreport_sample_rx(struct apple_rtkit *rtk)
 		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
 		break;
 	case APPLE_RTKIT_IOREPORT_IDLE:
+	case APPLE_RTKIT_IOREPORT_DONE:
+	case APPLE_RTKIT_IOREPORT_ABORTED:
 		break;
 	}
 	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
@@ -2348,6 +2384,7 @@ int apple_rtkit_readopt(struct apple_rtkit *rtk)
 	if (cancel_work_sync(&rtk->sync_ack_work))
 		apple_rtkit_saved_job_done(rtk);
 	flush_workqueue(rtk->wq);
+	apple_rtkit_drain_ioreport(rtk);
 	kfifo_reset(&rtk->sync_ack_fifo);
 	WRITE_ONCE(rtk->oslog_owed, 0);
 	WRITE_ONCE(rtk->v27_rx_failed, false);
@@ -2393,9 +2430,10 @@ EXPORT_SYMBOL_GPL(apple_rtkit_ioreport_size);
 int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
 				  size_t max_size, size_t *out_size)
 {
+	enum apple_rtkit_ioreport_state state;
 	u64 msg;
 	size_t len;
-	unsigned long flags, left;
+	unsigned long flags;
 	unsigned int timeout_ms;
 	int ret;
 
@@ -2419,6 +2457,11 @@ int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
 	}
 
 	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	if (rtk->ioreport_quiescing) {
+		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+		ret = -EAGAIN;
+		goto unlock;
+	}
 	if (rtk->ioreport_state != APPLE_RTKIT_IOREPORT_IDLE) {
 		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
 		ret = -EBUSY;
@@ -2433,36 +2476,45 @@ int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
 				       NULL, false);
 	if (ret) {
 		spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
-		if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING)
+		if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING ||
+		    rtk->ioreport_state == APPLE_RTKIT_IOREPORT_ABORTED)
 			rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
 		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
 		goto unlock;
 	}
 
 	timeout_ms = rtk->ioreport_timeout_ms ?: APPLE_RTKIT_IOREPORT_TIMEOUT_MS;
-	left = wait_for_completion_timeout(&rtk->ioreport_completion,
-					   msecs_to_jiffies(timeout_ms));
-	if (!left) {
-		bool arrived;
+	wait_for_completion_timeout(&rtk->ioreport_completion,
+				    msecs_to_jiffies(timeout_ms));
 
-		spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
-		if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
-			/*
-			 * Keep the timed-out request pending until its late
-			 * reply arrives so the next caller cannot accept a
-			 * stale sample.
-			 */
-			rtk->ioreport_state = APPLE_RTKIT_IOREPORT_TIMED_OUT;
-			arrived = false;
-		} else {
-			arrived = try_wait_for_completion(&rtk->ioreport_completion);
-		}
-		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	state = rtk->ioreport_state;
+	switch (state) {
+	case APPLE_RTKIT_IOREPORT_DONE:
+	case APPLE_RTKIT_IOREPORT_ABORTED:
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		break;
+	case APPLE_RTKIT_IOREPORT_WAITING:
+		/*
+		 * Keep the timed-out request pending until its late reply
+		 * arrives or the session resets so the next caller cannot
+		 * accept a stale sample.
+		 */
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_TIMED_OUT;
+		break;
+	case APPLE_RTKIT_IOREPORT_IDLE:
+	case APPLE_RTKIT_IOREPORT_TIMED_OUT:
+		break;
+	}
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
 
-		if (!arrived) {
-			ret = -ETIMEDOUT;
-			goto unlock;
-		}
+	if (state == APPLE_RTKIT_IOREPORT_WAITING) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
+	if (state != APPLE_RTKIT_IOREPORT_DONE) {
+		ret = -EAGAIN;
+		goto unlock;
 	}
 
 	if (!apple_rtkit_is_running(rtk) || READ_ONCE(rtk->crashed) ||
@@ -2621,6 +2673,7 @@ static void apple_rtkit_quiesce_rx(struct apple_rtkit *rtk)
 static void apple_rtkit_stop_rx(struct apple_rtkit *rtk)
 {
 	apple_rtkit_quiesce_rx(rtk);
+	apple_rtkit_drain_ioreport(rtk);
 	destroy_workqueue(rtk->wq);
 }
 
@@ -3037,15 +3090,16 @@ static int apple_rtkit_prepare_restart(struct apple_rtkit *rtk, bool full_handsh
 	int ret;
 
 	apple_rtkit_quiesce_rx(rtk);
+	apple_rtkit_drain_ioreport(rtk);
 
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
 
+	rtk->boot_result = -EINPROGRESS;
 	if (full_handshake) {
 		bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 		set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
-		rtk->boot_result = -EINPROGRESS;
 	}
 	rtk->crashed = false;
 	rtk->warm_restart = !full_handshake;
@@ -3108,8 +3162,9 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	apple_rtkit_quiesce_rx(rtk);
 
 	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	rtk->ioreport_quiescing = true;
 	if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
-		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_ABORTED;
 		complete(&rtk->ioreport_completion);
 	}
 	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
@@ -3119,6 +3174,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 		apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
 	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
 	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+	rtk->ioreport_quiescing = false;
 	reinit_completion(&rtk->ioreport_completion);
 	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
 	mutex_unlock(&rtk->ioreport_lock);

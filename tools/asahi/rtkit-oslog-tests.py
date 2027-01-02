@@ -49,6 +49,8 @@ typedef uint8_t u8; typedef uint64_t u64; typedef uint32_t u32;
 enum apple_rtkit_ioreport_state {
  APPLE_RTKIT_IOREPORT_IDLE = 0,
  APPLE_RTKIT_IOREPORT_WAITING,
+ APPLE_RTKIT_IOREPORT_DONE,
+ APPLE_RTKIT_IOREPORT_ABORTED,
  APPLE_RTKIT_IOREPORT_TIMED_OUT,
 };
 struct apple_rtkit_shmem { size_t size; };
@@ -62,6 +64,7 @@ struct apple_rtkit {
  int sync_ack_fifo;
  int ioreport_lock, ioreport_state_lock;
  enum apple_rtkit_ioreport_state ioreport_state;
+ bool ioreport_quiescing;
  bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashlog_retained, crashed, shutting_down;
  bool oslog_echo;
  u64 oslog_owed;

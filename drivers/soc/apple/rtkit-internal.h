@@ -82,6 +82,8 @@ static_assert(sizeof(struct apple_rtkit_crashlog_header) == 0x20);
 enum apple_rtkit_ioreport_state {
 	APPLE_RTKIT_IOREPORT_IDLE = 0,
 	APPLE_RTKIT_IOREPORT_WAITING,
+	APPLE_RTKIT_IOREPORT_DONE,
+	APPLE_RTKIT_IOREPORT_ABORTED,
 	APPLE_RTKIT_IOREPORT_TIMED_OUT,
 };
 
@@ -104,6 +106,7 @@ struct apple_rtkit {
 	/* Serializes ioreport_state transitions and ioreport_completion. */
 	spinlock_t ioreport_state_lock;
 	enum apple_rtkit_ioreport_state ioreport_state;
+	bool ioreport_quiescing;
 	unsigned int ioreport_timeout_ms;
 	bool strict_idle_waiting, strict_idle_poisoned, strict_retained_buffers;
 	/* Firmware 27 sleep callbacks accepted, including queued work and reply ACKs. */
