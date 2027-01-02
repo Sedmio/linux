@@ -8,7 +8,9 @@
 #include <drm/drm_print.h>
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
+#include <linux/platform_device.h>
 #endif
 
 #include <linux/moduleparam.h>
@@ -911,8 +913,13 @@ static int drm_crtc_set_brightness(struct apple_dcp *dcp)
 	struct drm_atomic_commit *commit;
 	struct drm_crtc_state *crtc_state;
 	struct drm_modeset_acquire_ctx ctx;
-	struct drm_crtc *crtc = &dcp->crtc->base;
+	typeof(dcp->crtc) apple_crtc = READ_ONCE(dcp->crtc);
+	struct drm_crtc *crtc;
 	int ret;
+
+	if (!apple_crtc)
+		return -ENODEV;
+	crtc = &apple_crtc->base;
 
 	commit = drm_atomic_commit_alloc(crtc->dev);
 	if (!commit)
@@ -926,7 +933,7 @@ retry:
 		goto out;
 
 	if (dcp_backlight_desktop(dcp) ? !dcp_backlight_pending(dcp) :
-	    !dcp->brightness.update)
+	    !READ_ONCE(dcp->brightness.update))
 		goto out;
 
 	crtc_state = drm_atomic_get_crtc_state(commit, crtc);
@@ -971,6 +978,8 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 {
 	if (READ_ONCE(dcp->quiescing))
 		return -ENODEV;
+	if (READ_ONCE(dcp->crashed))
+		return -EIO;
 	/*
 	 * While the compositor is presenting frames, let them carry a running
 	 * fade or pending lit level instead of injecting a brightness-only
@@ -1013,10 +1022,20 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 	if (!READ_ONCE(dcp->mode_state.valid) || READ_ONCE(dcp->s2r_fw_down))
 		return 0;
 
-	/* Wait 1 vblank cycle in the hope an atomic swap has already updated
-	 * the brightness */
-	if (!dcp_backlight_desktop(dcp))
-		msleep((1001 + 23) / 24); // 42ms for 23.976 fps
+	/*
+	 * Wait 1 vblank cycle in the hope an atomic swap has already updated
+	 * the brightness.
+	 */
+	if (!dcp_backlight_desktop(dcp)) {
+		msleep((1001 + 23) / 24); /* 42 ms for 23.976 fps */
+		if (READ_ONCE(dcp->quiescing))
+			return -ENODEV;
+		if (READ_ONCE(dcp->crashed))
+			return -EIO;
+		if (!READ_ONCE(dcp->mode_state.valid) ||
+		    READ_ONCE(dcp->s2r_fw_down))
+			return 0;
+	}
 
 	return drm_crtc_set_brightness(dcp);
 }
@@ -1047,9 +1066,11 @@ static void dcp_dac_fade_step(struct apple_dcp *dcp)
 
 /*
  * Outside the policy: whether the swap being built has a level to carry, that
- * of a running fade at this moment.
+ * of a running fade at this moment. Snapshot the DAC tuple under the lock so
+ * callers cannot observe a torn update from a concurrent brightness write.
  */
-bool dcp_backlight_take(struct apple_dcp *dcp)
+bool dcp_backlight_take(struct apple_dcp *dcp,
+			struct dcp_backlight_dac_state *state)
 {
 	unsigned long flags;
 	bool update;
@@ -1057,6 +1078,11 @@ bool dcp_backlight_take(struct apple_dcp *dcp)
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
 	dcp_dac_fade_step(dcp);
 	update = xchg(&dcp->brightness.update, false);
+	if (state) {
+		state->level_q16 = dcp->brightness.level_q16;
+		state->dac = dcp->brightness.dac;
+		state->off = dcp->brightness.off;
+	}
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	return update;
 }
@@ -1068,7 +1094,7 @@ static void dcp_dac_fade_work(struct work_struct *work)
 					     struct apple_dcp, brightness.fade_work);
 	struct dcp_brightness *b = &dcp->brightness;
 	unsigned long flags;
-	bool running;
+	bool running, update;
 
 	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed))
 		return;
@@ -1086,16 +1112,20 @@ static void dcp_dac_fade_work(struct work_struct *work)
 	}
 	dcp_dac_fade_step(dcp);
 	running = b->ramp.running;
+	update = b->update;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 
 	/* With no mode set, the next enable swap carries the pending level. */
-	if (READ_ONCE(b->update) && READ_ONCE(dcp->mode_state.valid)) {
+	if (update && READ_ONCE(dcp->mode_state.valid) &&
+	    !READ_ONCE(dcp->quiescing) && !READ_ONCE(dcp->crashed) &&
+	    !READ_ONCE(dcp->s2r_fw_down)) {
 		if (dcp_backlight_frames_flow(dcp))
 			running = true;
 		else
 			drm_crtc_set_brightness(dcp);
 	}
-	if (running)
+	if (running && !READ_ONCE(dcp->quiescing) &&
+	    !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->s2r_fw_down))
 		queue_delayed_work(system_freezable_wq, &b->fade_work,
 				   usecs_to_jiffies(DCP_BL_STEP_US));
 }
@@ -1196,6 +1226,7 @@ static bool dcp_backlight_controls_device(struct backlight_device *bd,
 					  struct device *display_dev)
 {
 	struct apple_dcp *dcp = bl_get_data(bd);
+	typeof(dcp->crtc) apple_crtc;
 
 	/* A framebuffer's first unblank must not apply the reporting default. */
 	if (dcp_backlight_desktop(dcp) &&
@@ -1203,8 +1234,10 @@ static bool dcp_backlight_controls_device(struct backlight_device *bd,
 	    !READ_ONCE(dcp->backlight.state.controlled))
 		return false;
 
+	apple_crtc = READ_ONCE(dcp->crtc);
 	return !display_dev || display_dev == dcp->dev ||
-		(dcp->crtc && display_dev == dcp->crtc->base.dev->dev);
+		(apple_crtc && apple_crtc->base.dev &&
+		 display_dev == apple_crtc->base.dev->dev);
 }
 
 static const struct backlight_ops dcp_backlight_ops = {
@@ -1257,11 +1290,12 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 {
 	struct device *dev = dcp->dev;
 	struct backlight_device *bl_dev;
+	typeof(dcp->brightness.nits) nits = READ_ONCE(dcp->brightness.nits);
 	int ret;
 	unsigned long flags;
 	struct backlight_properties props = {
 		.type = BACKLIGHT_PLATFORM,
-		.brightness = dcp->brightness.nits,
+		.brightness = nits,
 		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 	props.max_brightness = min(dcp->brightness.maximum, MAX_BRIGHTNESS_PART2 / DCP_BL_NIT - 1);
@@ -1310,6 +1344,23 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	}
 
+	/*
+	 * Seed DAC brightness state before exposing apple-panel-bl so a
+	 * concurrent sysfs/fbdev write during registration cannot race with
+	 * or be overwritten by post-registration initialization.
+	 */
+	if (!dcp_backlight_active(dcp) &&
+	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
+		u32 level_q16 = clamp(nits, 0, U16_MAX) * DCP_BL_NIT;
+		u32 dac = calculate_dac(dcp, level_q16);
+
+		spin_lock_irqsave(&dcp->backlight.lock, flags);
+		dcp->brightness.off = !level_q16;
+		dcp->brightness.level_q16 = level_q16;
+		dcp->brightness.dac = dac;
+		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	}
+
 	bl_dev = devm_backlight_device_register(dev, "apple-panel-bl", dev, dcp,
 						dcp_backlight_select_ops(dcp),
 						&props);
@@ -1327,12 +1378,6 @@ int dcp_backlight_register(struct apple_dcp *dcp)
 	/* A hint may have arrived between the property snapshot and registration. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		dcp_backlight_sync_hint(dcp);
-	if (!dcp_backlight_active(dcp) &&
-	    dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP) {
-		dcp->brightness.level_q16 = clamp(dcp->brightness.nits, 0, U16_MAX) *
-					    DCP_BL_NIT;
-		dcp->brightness.dac = calculate_dac(dcp, dcp->brightness.level_q16);
-	}
 
 	return 0;
 }
@@ -1903,6 +1948,291 @@ static void dcp_backlight_update_frame_flow_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_backlight_test_kicks), 4);
 }
 
+static void dcp_backlight_dac_register_init_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct platform_device *pdev;
+	struct dcp_backlight_dac_state snap = {};
+
+	/* Allocate dcp before pdev so LIFO devm teardown unregisters bl_dev first. */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	pdev = kunit_platform_device_alloc(test, "apple-dcp-bl-test", -1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	spin_lock_init(&dcp->backlight.lock);
+	dcp->dev = &pdev->dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->panel.width_mm = 286;
+	dcp->brightness.maximum = 420;
+	dcp->brightness.nits = 200;
+	dcp->brightness.off = true;
+
+	KUNIT_ASSERT_EQ(test, dcp_backlight_register(dcp), 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->brightness.bl_dev);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.bl_dev->props.brightness, 200);
+	KUNIT_EXPECT_FALSE(test, dcp->brightness.off);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.level_q16, 200U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.dac,
+			calculate_dac(dcp, 200U * DCP_BL_NIT));
+
+	dcp->brightness.update = true;
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_take(dcp, &snap));
+	KUNIT_EXPECT_FALSE(test, snap.off);
+	KUNIT_EXPECT_EQ(test, snap.level_q16, 200U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, snap.dac, calculate_dac(dcp, 200U * DCP_BL_NIT));
+
+	devm_backlight_device_unregister(dcp->dev, dcp->brightness.bl_dev);
+	dcp->brightness.bl_dev = NULL;
+
+	/* Zero initial brightness must initialize off=true and level_q16=0. */
+	dcp->brightness.nits = 0;
+	dcp->brightness.off = false;
+	dcp->brightness.level_q16 = 150U * DCP_BL_NIT;
+	KUNIT_ASSERT_EQ(test, dcp_backlight_register(dcp), 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->brightness.bl_dev);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.off);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.level_q16, 0U);
+	KUNIT_EXPECT_EQ(test, dcp->brightness.dac, calculate_dac(dcp, 0U));
+}
+
+struct dcp_bl_take_race_ctx {
+	struct work_struct work;
+	struct apple_dcp *dcp;
+	struct completion started;
+	atomic_t stop;
+};
+
+static void dcp_bl_take_race_writer(struct work_struct *work)
+{
+	struct dcp_bl_take_race_ctx *ctx =
+		container_of(work, struct dcp_bl_take_race_ctx, work);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct dcp_brightness *b = &dcp->brightness;
+	unsigned int i;
+
+	complete(&ctx->started);
+	for (i = 0; i < 400 && !atomic_read(&ctx->stop); i++) {
+		u32 nits = (i & 1) ? 300U : 0U;
+		u32 level = nits * DCP_BL_NIT;
+		u32 dac = calculate_dac(dcp, level);
+		unsigned long flags;
+
+		spin_lock_irqsave(&dcp->backlight.lock, flags);
+		b->off = !nits;
+		b->level_q16 = level;
+		b->dac = dac;
+		b->update = true;
+		spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+		cpu_relax();
+	}
+}
+
+static void dcp_bl_take_race_cleanup(void *data)
+{
+	struct dcp_bl_take_race_ctx *ctx = data;
+
+	atomic_set(&ctx->stop, 1);
+	flush_work(&ctx->work);
+}
+
+static void dcp_backlight_take_dac_snapshot_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_brightness *b;
+	struct dcp_backlight_dac_state snap = {};
+	struct dcp_bl_take_race_ctx *ctx;
+	u32 dac_0, dac_250, dac_350;
+	unsigned int i;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	spin_lock_init(&dcp->backlight.lock);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	b = &dcp->brightness;
+	dac_0 = calculate_dac(dcp, 0U);
+	dac_250 = calculate_dac(dcp, 250U * DCP_BL_NIT);
+	dac_350 = calculate_dac(dcp, 350U * DCP_BL_NIT);
+
+	/* Synchronous take snapshots level_q16, dac, and off atomically. */
+	b->off = false;
+	b->level_q16 = 250U * DCP_BL_NIT;
+	b->dac = dac_250;
+	b->update = true;
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_take(dcp, &snap));
+	KUNIT_EXPECT_FALSE(test, b->update);
+	KUNIT_EXPECT_FALSE(test, snap.off);
+	KUNIT_EXPECT_EQ(test, snap.level_q16, 250U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, snap.dac, dac_250);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_take(dcp, &snap));
+
+	/* Active DAC ramp step inside dcp_backlight_take() is captured in snap. */
+	b->fade_to = 350;
+	b->ramp = (struct dcp_bl_ramp) {
+		.from = dcp_bl_lightness(250U * DCP_BL_NIT),
+		.to = dcp_bl_lightness(350U * DCP_BL_NIT),
+		.start = 0,
+		.length = DCP_BL_FADE_US,
+		.running = true,
+	};
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_take(dcp, &snap));
+	KUNIT_EXPECT_FALSE(test, b->ramp.running);
+	KUNIT_EXPECT_FALSE(test, snap.off);
+	KUNIT_EXPECT_EQ(test, snap.level_q16, 350U * DCP_BL_NIT);
+	KUNIT_EXPECT_EQ(test, snap.dac, dac_350);
+
+	/* NULL state pointer remains safe. */
+	b->update = true;
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_take(dcp, NULL));
+	KUNIT_EXPECT_FALSE(test, b->update);
+
+	/* Concurrent updates must never yield a torn (off, level_q16, dac) tuple. */
+	b->off = true;
+	b->level_q16 = 0;
+	b->dac = dac_0;
+	ctx->dcp = dcp;
+	init_completion(&ctx->started);
+	atomic_set(&ctx->stop, 0);
+	INIT_WORK(&ctx->work, dcp_bl_take_race_writer);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							dcp_bl_take_race_cleanup,
+							ctx), 0);
+	schedule_work(&ctx->work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->started, 5 * HZ), 0UL);
+
+	for (i = 0; i < 400; i++) {
+		dcp_backlight_take(dcp, &snap);
+		KUNIT_EXPECT_EQ(test, snap.off, snap.level_q16 == 0U);
+		KUNIT_EXPECT_EQ(test, snap.dac, calculate_dac(dcp, snap.level_q16));
+		cpu_relax();
+	}
+}
+
+struct dcp_bl_post_sleep_ctx {
+	struct delayed_work dwork;
+	struct apple_dcp *dcp;
+	unsigned int mode;
+};
+
+static void dcp_bl_post_sleep_flip(struct work_struct *work)
+{
+	struct dcp_bl_post_sleep_ctx *ctx =
+		container_of(to_delayed_work(work),
+			     struct dcp_bl_post_sleep_ctx, dwork);
+
+	switch (ctx->mode) {
+	case 0:
+		WRITE_ONCE(ctx->dcp->crashed, true);
+		break;
+	case 1:
+		WRITE_ONCE(ctx->dcp->s2r_fw_down, true);
+		break;
+	case 2:
+		WRITE_ONCE(ctx->dcp->mode_state.valid, false);
+		break;
+	default:
+		WRITE_ONCE(ctx->dcp->quiescing, true);
+		break;
+	}
+}
+
+static void dcp_bl_post_sleep_cleanup(void *data)
+{
+	struct dcp_bl_post_sleep_ctx *ctx = data;
+
+	cancel_delayed_work_sync(&ctx->dwork);
+}
+
+static void dcp_backlight_null_crtc_and_post_sleep_guards_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct apple_crtc *apple_crtc;
+	struct backlight_device *bd;
+	struct device dev_a = {};
+	struct device dev_b = {};
+	struct dcp_bl_post_sleep_ctx *flip;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	apple_crtc = kunit_kzalloc(test, sizeof(*apple_crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, apple_crtc);
+	bd = kunit_kzalloc(test, sizeof(*bd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bd);
+	flip = kunit_kzalloc(test, sizeof(*flip), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, flip);
+
+	spin_lock_init(&dcp->backlight.lock);
+	INIT_DELAYED_WORK(&dcp->brightness.fade_work, dcp_backlight_test_work);
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->dev = &dev_a;
+	dcp->panel.width_mm = 286;
+	dcp->brightness.update = true;
+	WRITE_ONCE(dcp->mode_state.valid, true);
+
+	/* NULL dcp->crtc must return -ENODEV instead of dereferencing NULL. */
+	KUNIT_EXPECT_EQ(test, drm_crtc_set_brightness(dcp), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), -ENODEV);
+
+	/* Entry guards reject crashed and quiescing immediately. */
+	WRITE_ONCE(dcp->crashed, true);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), -EIO);
+	WRITE_ONCE(dcp->crashed, false);
+	WRITE_ONCE(dcp->quiescing, true);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), -ENODEV);
+	WRITE_ONCE(dcp->quiescing, false);
+
+	/* Post-msleep state transitions must abort before drm_crtc_set_brightness(). */
+	flip->dcp = dcp;
+	INIT_DELAYED_WORK(&flip->dwork, dcp_bl_post_sleep_flip);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							dcp_bl_post_sleep_cleanup,
+							flip), 0);
+
+	flip->mode = 0;
+	schedule_delayed_work(&flip->dwork, msecs_to_jiffies(5));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), -EIO);
+	flush_delayed_work(&flip->dwork);
+	WRITE_ONCE(dcp->crashed, false);
+
+	flip->mode = 1;
+	schedule_delayed_work(&flip->dwork, msecs_to_jiffies(5));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	flush_delayed_work(&flip->dwork);
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+
+	flip->mode = 2;
+	schedule_delayed_work(&flip->dwork, msecs_to_jiffies(5));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+	flush_delayed_work(&flip->dwork);
+	WRITE_ONCE(dcp->mode_state.valid, true);
+
+	/* controls_device handles NULL crtc and NULL crtc->base.dev safely. */
+	dev_set_drvdata(&bd->dev, dcp);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_controls_device(bd, NULL));
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_controls_device(bd, &dev_a));
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_controls_device(bd, &dev_b));
+	WRITE_ONCE(dcp->crtc, apple_crtc);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_controls_device(bd, &dev_b));
+	WRITE_ONCE(dcp->crtc, NULL);
+
+	/* dcp_dac_fade_work() must not requeue when quiescing or crashed. */
+	dcp->brightness.ramp.running = true;
+	dcp->brightness.ramp.start = ktime_to_us(ktime_get());
+	dcp->brightness.ramp.length = DCP_BL_FADE_US;
+	dcp->brightness.fade_to = 300;
+	WRITE_ONCE(dcp->quiescing, true);
+	dcp_dac_fade_work(&dcp->brightness.fade_work.work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->brightness.fade_work));
+	WRITE_ONCE(dcp->quiescing, false);
+	WRITE_ONCE(dcp->crashed, true);
+	dcp_dac_fade_work(&dcp->brightness.fade_work.work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->brightness.fade_work));
+	WRITE_ONCE(dcp->crashed, false);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
@@ -1910,6 +2240,9 @@ static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
 	KUNIT_CASE(dcp_backlight_fw_down_defers_dac_update_test),
 	KUNIT_CASE(dcp_backlight_update_frame_flow_test),
+	KUNIT_CASE(dcp_backlight_dac_register_init_test),
+	KUNIT_CASE(dcp_backlight_take_dac_snapshot_test),
+	KUNIT_CASE(dcp_backlight_null_crtc_and_post_sleep_guards_test),
 	{}
 };
 

@@ -78,7 +78,7 @@ static void dcp_edr_prepare_v13_5(struct apple_dcp *dcp,
 		dcp->edr_restart = false;
 		return;
 	}
-	if (!sdr || dcp->brightness.off)
+	if (!sdr || READ_ONCE(dcp->brightness.off))
 		return;
 	dcp->edr_restart = false;
 	if (dcp->output_edr)
@@ -1634,9 +1634,9 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
 			/* Firmware can report the old 420-nit scale above the cap. */
 			if (dcp->brightness.maximum && nits > dcp->brightness.maximum)
 				nits = dcp->brightness.maximum;
-			dcp->brightness.nits = nits;
+			WRITE_ONCE(dcp->brightness.nits, nits);
 			/* notify backlight device of the initial brightness */
-			if (!dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
+			if (!READ_ONCE(dcp->brightness.bl_dev) && dcp->brightness.maximum > 0)
 				schedule_work(&dcp->bl_register_wq);
 			trace_iomfb_brightness(dcp, prop->value);
 		}
@@ -5608,6 +5608,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	u32 notch_y;
 
 #if !DCP_FW_DESKTOP_26(DCP_FW_VER)
+	struct dcp_backlight_dac_state dac_state = {};
 	bool update_brightness;
 #endif
 
@@ -5972,7 +5973,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if DCP_FW_H17(DCP_FW_VER)
 			    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
 #endif
-			    dcp_backlight_take(dcp);
+			    dcp_backlight_take(dcp, &dac_state);
 	if (update_brightness) {
 #if DCP_FW_H17(DCP_FW_VER)
 		/*
@@ -5980,13 +5981,17 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * same swap bytes as H17P. Without a requested or reported
 		 * level, send nothing rather than 0 nits.
 		 */
-		u32 nits_q16 = dcp->brightness.level_q16;
+		u32 nits_q16 = dac_state.level_q16;
 
 		/* The backlight core's 0 for a blank or suspend is not sent. */
-		if (!nits_q16)
-			nits_q16 = max(dcp->brightness.bl_dev ?
-				       dcp->brightness.bl_dev->props.brightness :
-				       dcp->brightness.nits, 0) * DCP_BL_NIT;
+		if (!nits_q16) {
+			struct backlight_device *bd =
+				READ_ONCE(dcp->brightness.bl_dev);
+
+			nits_q16 = max(bd ? bd->props.brightness :
+				       READ_ONCE(dcp->brightness.nits), 0) *
+				   DCP_BL_NIT;
+		}
 
 		if (nits_q16) {
 			iomfb_encode_backlight_swap_h17p((u8 *)&req->swap, nits_q16,
@@ -6005,25 +6010,27 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * Keep the exact pre-EDR wire bytes when brightness.off is set.
 		 */
 		req->swap.bl_flags[0] = 1;
-		put_unaligned_le64(((u64)(dcp->brightness.off ? 0 : 0x40) << 56) |
-				   ((u64)dcp->brightness.dac << 24),
+		put_unaligned_le64(((u64)(dac_state.off ? 0 : 0x40) << 56) |
+				   ((u64)dac_state.dac << 24),
 				   &req->swap.bl_nits);
-		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
+		dcp_backlight_presented(dcp, dac_state.level_q16);
 #else
 #if DCP_FW_LAYOUT_14_7(DCP_FW_VER)
 		req->swap.bl_update = 1;
 #else
 		req->swap.bl_unk = 1;
 #endif
-		req->swap.bl_value = dcp->brightness.dac;
-		req->swap.bl_power = dcp->brightness.off ? 0 : 0x40;
-		dcp_backlight_presented(dcp, dcp->brightness.level_q16);
+		req->swap.bl_value = dac_state.dac;
+		req->swap.bl_power = dac_state.off ? 0 : 0x40;
+		dcp_backlight_presented(dcp, dac_state.level_q16);
 #endif
 	}
 #if DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
 	if (dcp_has_panel(dcp) && has_surface) {
-		u32 sdr = READ_ONCE(dcp->brightness.level_q16) ?:
-			  max(READ_ONCE(dcp->brightness.nits), 0) * DCP_BL_NIT;
+		u32 sdr = update_brightness ?
+			  (dac_state.off ? 0 : dac_state.level_q16) :
+			  (READ_ONCE(dcp->brightness.level_q16) ?:
+			   max(READ_ONCE(dcp->brightness.nits), 0) * DCP_BL_NIT);
 
 		dcp_edr_prepare_v13_5(dcp, &req->swap, update_brightness, sdr);
 	}

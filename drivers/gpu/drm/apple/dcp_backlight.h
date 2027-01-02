@@ -705,8 +705,16 @@ static inline int dcp_bl_presented_actual(const struct dcp_bl_presented *present
 
 struct apple_dcp;
 
+/* Consistent DAC backlight tuple snapshotted under dcp->backlight.lock. */
+struct dcp_backlight_dac_state {
+	u32 level_q16;
+	u32 dac;
+	bool off;
+};
+
 void dcp_backlight_presented(struct apple_dcp *dcp, u32 nits_q16);
-bool dcp_backlight_take(struct apple_dcp *dcp);
+bool dcp_backlight_take(struct apple_dcp *dcp,
+			struct dcp_backlight_dac_state *state);
 
 void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on);
 u32 dcp_backlight_desktop_level(struct apple_dcp *dcp);
