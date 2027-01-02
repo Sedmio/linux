@@ -4,6 +4,8 @@
 #include <kunit/of.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
@@ -6978,6 +6980,170 @@ static void apple_dart_test_map_locked_ttbr_existing_preserved(struct kunit *tes
 	KUNIT_EXPECT_TRUE(test, apple_dart_locked_ttbr_unmapped(&stream, 0));
 }
 
+struct apple_dart_test_retire_race_ctx {
+	struct apple_dart_stream_map stream;
+	struct completion worker_started;
+	struct completion worker_done;
+	bool test_map;
+	int inject_ret;
+	int worker_ret;
+	int worker_retire_err;
+	bool worker_blocked_in_inv;
+	bool retiring_set_in_inv;
+};
+
+static int apple_dart_test_retire_race_worker(void *data)
+{
+	struct apple_dart_test_retire_race_ctx *ctx = data;
+
+	complete(&ctx->worker_started);
+	if (ctx->test_map) {
+		ctx->worker_ret = apple_dart_hw_map_locked_ttbr(&ctx->stream, 0);
+	} else {
+		ctx->worker_ret = apple_dart_hw_unmap_locked_ttbr(&ctx->stream, 0);
+		ctx->worker_retire_err = apple_dart_retire_error(&ctx->stream);
+	}
+	complete(&ctx->worker_done);
+	return 0;
+}
+
+static int apple_dart_test_retire_race_fw_inv(struct apple_dart_stream_map *stream,
+					      u64 lo, u64 hi)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart_test_retire_race_ctx *ctx = test->priv;
+	struct task_struct *worker;
+
+	ctx->retiring_set_in_inv = apple_dart_locked_retiring(stream->dart, 0);
+	worker = kthread_run(apple_dart_test_retire_race_worker, ctx,
+			     "dart-retire-race");
+	if (IS_ERR(worker)) {
+		ctx->worker_ret = PTR_ERR(worker);
+		return ctx->inject_ret;
+	}
+	if (wait_for_completion_timeout(&ctx->worker_started,
+					msecs_to_jiffies(2000)))
+		ctx->worker_blocked_in_inv =
+			!wait_for_completion_timeout(&ctx->worker_done,
+						     msecs_to_jiffies(20));
+	return ctx->inject_ret;
+}
+
+static void apple_dart_test_unmap_locked_ttbr_serializes_concurrent_retire(struct kunit *test)
+{
+	struct apple_dart_test_retire_race_ctx *ctx;
+	struct apple_dart *dart;
+	u64 *root;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	root = apple_dart_test_alloc_root_page(test);
+	dart = apple_dart_test_locked_t8110(test, "apple-dart-retire-race", root);
+	dart->fw_mirror = true;
+	ctx->stream.dart = dart;
+	__set_bit(0, ctx->stream.sidmap);
+
+	/*
+	 * Phase 1: a concurrent unmap (as in apple_dart_domain_free()) must
+	 * wait until the in-flight retirement finishes and latches its error.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dart_hw_map_locked_ttbr(&ctx->stream, 0), 0);
+	init_completion(&ctx->worker_started);
+	init_completion(&ctx->worker_done);
+	ctx->test_map = false;
+	ctx->inject_ret = -ETIMEDOUT;
+	test->priv = ctx;
+	kunit_activate_static_stub(test, apple_dart_fw_invalidate,
+				   apple_dart_test_retire_race_fw_inv);
+
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_unmap_locked_ttbr(&ctx->stream, 0),
+			-ETIMEDOUT);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&ctx->worker_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_TRUE(test, ctx->retiring_set_in_inv);
+	KUNIT_EXPECT_TRUE(test, ctx->worker_blocked_in_inv);
+	KUNIT_EXPECT_EQ(test, ctx->worker_ret, 0);
+	KUNIT_EXPECT_EQ(test, ctx->worker_retire_err, -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, apple_dart_locked_retiring(dart, 0));
+
+	/*
+	 * Phase 2: a concurrent map_locked_ttbr() must wait until the in-flight
+	 * retirement completes before publishing a new locked root.
+	 */
+	kunit_deactivate_static_stub(test, apple_dart_fw_invalidate);
+	KUNIT_ASSERT_EQ(test, apple_dart_hw_map_locked_ttbr(&ctx->stream, 0), 0);
+	init_completion(&ctx->worker_started);
+	init_completion(&ctx->worker_done);
+	ctx->test_map = true;
+	ctx->inject_ret = 0;
+	ctx->worker_blocked_in_inv = false;
+	ctx->retiring_set_in_inv = false;
+	kunit_activate_static_stub(test, apple_dart_fw_invalidate,
+				   apple_dart_test_retire_race_fw_inv);
+
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_unmap_locked_ttbr(&ctx->stream, 0), 0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&ctx->worker_done,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_TRUE(test, ctx->retiring_set_in_inv);
+	KUNIT_EXPECT_TRUE(test, ctx->worker_blocked_in_inv);
+	KUNIT_EXPECT_EQ(test, ctx->worker_ret, 0);
+	KUNIT_EXPECT_NOT_NULL(test, dart->locked_ttbr[0][0]);
+	KUNIT_EXPECT_FALSE(test, apple_dart_locked_retiring(dart, 0));
+
+	kunit_deactivate_static_stub(test, apple_dart_fw_invalidate);
+	KUNIT_EXPECT_EQ(test, apple_dart_hw_unmap_locked_ttbr(&ctx->stream, 0), 0);
+}
+
+static void apple_dart_test_unmap_locked_ttbr_snapshots_fw_slots_before_detach(struct kunit *test)
+{
+	DECLARE_BITMAP(fw_slots, DART_MAX_ROOT_ENTRIES);
+	struct apple_dart_fw_inv_range range;
+	struct apple_dart *dart;
+	u64 *live, *owned;
+	u64 slot_span = BIT_ULL(ilog2(SZ_16K) + ilog2(SZ_16K / sizeof(u64)));
+	u32 expected_start;
+
+	live = apple_dart_test_alloc_root_page(test);
+	owned = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, owned);
+
+	dart = apple_dart_test_locked_t8110(test, "apple-dart-fw-slot-snap", live);
+	dart->fw_handoff = true;
+	dart->locked_window[0] = 0;
+
+	/* Slot 0 is firmware-owned; slot 1 is Linux-owned and retired. */
+	live[0] = 0x1401ULL;
+	live[1] = 0x801ULL;
+	owned[1] = 0x801ULL;
+
+	apple_dart_retire_root(live, owned, SZ_16K / sizeof(u64));
+	KUNIT_ASSERT_TRUE(test, apple_dart_fw_range_params(dart, 0, 0, U64_MAX, &range));
+	apple_dart_fw_snapshot_slots_locked(dart, live, owned, NULL, &range, fw_slots);
+	KUNIT_EXPECT_TRUE(test, test_bit(0, fw_slots));
+	KUNIT_EXPECT_FALSE(test, test_bit(1, fw_slots));
+
+	/*
+	 * Simulate a concurrent writer installing a new valid PTE in slot 1
+	 * after detach; with owned[1] == 0, re-scanning live[] would classify
+	 * slot 1 as foreign and skip invalidating it, while the pre-detach
+	 * snapshot still invalidates slot 1 and skips firmware slot 0.
+	 */
+	WRITE_ONCE(live[1], 0x2401ULL);
+	KUNIT_EXPECT_TRUE(test, apple_dart_fw_slot_foreign(live, owned, 1));
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_fw_invalidate_snapshot(dart, 0, &range, true,
+							  fw_slots, 0, U64_MAX),
+			0);
+	KUNIT_EXPECT_GT(test, dart->tlb_commands, 0U);
+	expected_start = (slot_span >> ilog2(SZ_16K)) << 2;
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_T8110_TLB_START),
+			expected_start);
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_v27_banks),
 	KUNIT_CASE(apple_dart_test_parse_own_tunables),
@@ -7039,6 +7205,8 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_unmap_locked_ttbr_detached_fw_invalidate),
 	KUNIT_CASE(apple_dart_test_unmap_locked_ttbr_idempotent),
 	KUNIT_CASE(apple_dart_test_map_locked_ttbr_existing_preserved),
+	KUNIT_CASE(apple_dart_test_unmap_locked_ttbr_serializes_concurrent_retire),
+	KUNIT_CASE(apple_dart_test_unmap_locked_ttbr_snapshots_fw_slots_before_detach),
 	KUNIT_CASE(apple_dart_test_retire_publish),
 	KUNIT_CASE(apple_dart_test_retire_pm),
 	KUNIT_CASE(apple_dart_test_retire_unfenced),

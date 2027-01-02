@@ -66,8 +66,21 @@ static void guard_exit(int **lock)
 #define __set_bit(n,p) ((p)[BIT_WORD(n)]|=BIT_MASK(n))
 #define __clear_bit(n,p) ((p)[BIT_WORD(n)]&=~BIT_MASK(n))
 #define for_each_set_bit(n,p,b) for((n)=0;(n)<(b);(n)++) if(test_bit(n,p))
-static size_t find_next_bit(unsigned long*p,size_t n,size_t a){for(;a<n;a++)if(test_bit(a,p))break;return a;}
-static size_t find_next_zero_bit(unsigned long*p,size_t n,size_t a){for(;a<n;a++)if(!test_bit(a,p))break;return a;}
+static size_t find_next_bit(const unsigned long *p, size_t n, size_t a)
+{
+	for (; a < n; a++)
+		if (test_bit(a, p))
+			break;
+	return a;
+}
+
+static size_t find_next_zero_bit(const unsigned long *p, size_t n, size_t a)
+{
+	for (; a < n; a++)
+		if (!test_bit(a, p))
+			break;
+	return a;
+}
 struct apple_dart_hw;struct device;
 struct apple_dart {
 	struct device *dev;
@@ -88,6 +101,7 @@ struct apple_dart {
 	/* The TCR format a locked root was adopted with (apple_dart_cached_tcr_4level()). */
 	DECLARE_BITMAP(locked_tcr_valid, 64);
 	DECLARE_BITMAP(locked_tcr_four, 64);
+	DECLARE_BITMAP(locked_retiring, 64);
 	bool display_tcr_cached, commands_gated, pmp_wake_gated, host_off, display_unpowered;
 	void *regs;
 	int lock, locked_retire_err[2];
@@ -101,6 +115,17 @@ struct apple_dart {
 	bool retained_mtp_translated;
 	bool retained_mtp_narrowed;
 };
+
+struct apple_dart_fw_inv_range {
+	u64 base, start_dva, end_dva;
+	u32 slot_shift;
+	size_t entries, first, last;
+	bool four_level;
+};
+
+static int apple_dart_locked_retire_wq;
+#define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
+#define wake_up_all(wq) ((void)(wq))
 struct apple_dart_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_atomic_stream_map {struct apple_dart*dart;unsigned long sidmap[1];};
 struct apple_dart_dcp;

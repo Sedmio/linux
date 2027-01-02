@@ -611,6 +611,8 @@ struct apple_dart {
 	/* Cached TCR_4LEVEL state for streams mapped via locked_ttbr. */
 	DECLARE_BITMAP(locked_tcr_valid, DART_MAX_STREAMS);
 	DECLARE_BITMAP(locked_tcr_four, DART_MAX_STREAMS);
+	/* Streams with a locked-root retirement TLB invalidation in flight. */
+	DECLARE_BITMAP(locked_retiring, DART_MAX_STREAMS);
 	/*
 	 * First DVA of the window of the domain using each locked stream.  The
 	 * window can be the client's own (apple,dma-range on the client node)
