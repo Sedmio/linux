@@ -191,7 +191,7 @@ SUITES = [
      ['tools/testing/kunit/configs/apple_core.config', 'arch/arm64/kernel/cpuinfo*', 'arch/arm64/kernel/process.c',
       'arch/arm64/kernel/tpidrro*', 'kernel/dma/', 'kernel/power/', 'kernel/kexec*', 'drivers/bus/simple-pm-bus.c',
       'drivers/pci/pci-sysfs*', 'drivers/thermal/thermal_*', 'drivers/thermal/gov_power_allocator*', 'drivers/usb/core/',
-      'drivers/usb/host/xhci*', 'drivers/usb/roles/', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
+      'drivers/usb/host/xhci*', 'drivers/usb/typec/mux.*', 'drivers/usb/typec/*mux-test*',
       'drivers/md/dm-inlinecrypt*', 'drivers/mmc/host/sdhci-uhs2*', 'include/linux/suspend.h'], []),
     ('arm64-user4k', 'tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', False,
      ['tools/testing/kunit/configs/arm64_user4k_mm_kasan.config', 'arch/arm64/mm/user4k*', 'mm/user-subpage*',

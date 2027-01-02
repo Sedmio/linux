@@ -212,9 +212,6 @@ static void role_test_unregister_drains_op(struct kunit *test, bool test_get)
 	INIT_WORK(&ctx->op_work, role_drain_op_work);
 	INIT_WORK(&ctx->unreg_work, role_drain_unreg_work);
 	ctx->test_get = test_get;
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, role_drain_cleanup, ctx),
-			0);
 
 	desc.fwnode = fwnode;
 	desc.driver_data = ctx;
@@ -226,6 +223,10 @@ static void role_test_unregister_drains_op(struct kunit *test, bool test_get)
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, role_test_put_sw,
 						  ctx->sw),
+			0);
+	/* Register after role_test_put_sw so LIFO drains workers before put(). */
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, role_drain_cleanup, ctx),
 			0);
 
 	schedule_work(&ctx->op_work);
@@ -304,12 +305,16 @@ static void usb_role_switch_driverless_parent_test(struct kunit *test)
 	};
 	struct usb_role_switch *sw;
 	struct device *dev;
+	int ret;
 
 	dev = kzalloc_obj(*dev);
 	KUNIT_ASSERT_NOT_NULL(test, dev);
 	dev->release = role_test_bare_dev_release;
 	dev_set_name(dev, "usb-role-driverless-parent");
-	KUNIT_ASSERT_EQ(test, device_register(dev), 0);
+	ret = device_register(dev);
+	if (ret)
+		put_device(dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
 						  role_test_bare_dev_unregister,

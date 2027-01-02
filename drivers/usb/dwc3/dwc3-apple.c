@@ -4206,14 +4206,16 @@ static void dwc3_apple_remove_role_switch_no_deadlock_test(struct kunit *test)
 						  fwnode),
 			0);
 
+	/* Allocate before pdev so LIFO teardown unregisters pdev before freeing appledwc. */
+	appledwc = kunit_kzalloc(test, sizeof(*appledwc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, appledwc);
+
 	pdev = kunit_platform_device_alloc(test, "dwc3-apple-role-remove",
 					   PLATFORM_DEVID_AUTO);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
 	device_set_node(&pdev->dev, fwnode);
 	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
 
-	appledwc = kunit_kzalloc(test, sizeof(*appledwc), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, appledwc);
 	appledwc->dev = &pdev->dev;
 	appledwc->hw = &dwc3_apple_t8103_hw;
 	appledwc->dwc.dev = &pdev->dev;
