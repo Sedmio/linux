@@ -4193,6 +4193,140 @@ static void apple_jpeg_custom_stride_v4l2_fmt_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.plane_fmt[0].sizeimage, 768U * (480U + 240U));
 }
 
+static void *aj_test_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops aj_test_mem_ops = {
+	.cookie = aj_test_cookie,
+};
+
+static void apple_jpeg_prepare_planes_test(struct kunit *test)
+{
+	static const u32 fmts[] = {
+		V4L2_PIX_FMT_NV12,
+		V4L2_PIX_FMT_ABGR32,
+		V4L2_PIX_FMT_GREY,
+	};
+	struct device *dev = kunit_device_register(test, "apple-jpeg-prep");
+	struct apple_jpeg *jpeg;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_jpeg_ctx *ctx;
+	struct vb2_queue *qs;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg), 0);
+	aj_kunit_set_variant(jpeg, &apple_jpeg_t6000);
+
+	/* Encoder OUTPUT allows bytesused == 0 to reach aj_prepare_planes(); others do not. */
+	ctx = aj_test_setup_dec_m2m(test, "aj-prep-queues", &m2m_ctx);
+	qs = kunit_kcalloc(test, 4, sizeof(*qs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, qs);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, false, &qs[0], &qs[1]), 0);
+	KUNIT_EXPECT_TRUE(test, qs[0].allow_zero_bytesused);
+	KUNIT_EXPECT_FALSE(test, qs[1].allow_zero_bytesused);
+	KUNIT_ASSERT_EQ(test, aj_kunit_queue_init(ctx, true, &qs[2], &qs[3]), 0);
+	KUNIT_EXPECT_FALSE(test, qs[2].allow_zero_bytesused);
+	KUNIT_EXPECT_FALSE(test, qs[3].allow_zero_bytesused);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(fmts); i++) {
+		struct v4l2_pix_format_mplane pix = {
+			.width = 642,
+			.height = 482,
+			.pixelformat = fmts[i],
+		};
+		struct vb2_queue q = {
+			.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+			.mem_ops = &aj_test_mem_ops,
+		};
+		struct vb2_buffer vb = {};
+		dma_addr_t dva = SZ_16M;
+		u32 size;
+
+		aj_fill_raw(jpeg, &pix);
+		size = pix.plane_fmt[0].sizeimage;
+
+		/* OUTPUT: bytesused 0 fills sizeimage; exact and padded payloads stay. */
+		vb.vb2_queue = &q;
+		vb.type = q.type;
+		vb.num_planes = 1;
+		vb.planes[0].mem_priv = &dva;
+		vb.planes[0].length = size + SZ_4K;
+		vb.planes[0].bytesused = 0;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), 0);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size);
+
+		vb.planes[0].bytesused = size;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), 0);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size);
+
+		vb.planes[0].bytesused = size + SZ_4K;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), 0);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size + SZ_4K);
+
+		/* Non-zero data_offset (both small and > sizeimage) is rejected untouched. */
+		vb.planes[0].data_offset = 64;
+		vb.planes[0].bytesused = size + 64;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size + 64);
+
+		vb.planes[0].data_offset = size + 64;
+		vb.planes[0].length = size * 2 + 64;
+		vb.planes[0].bytesused = size + 128;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size + 128);
+
+		/* Truncated or overflowing OUTPUT payload is rejected untouched. */
+		vb.planes[0].data_offset = 0;
+		vb.planes[0].length = size;
+		vb.planes[0].bytesused = size - 1;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size - 1);
+
+		vb.planes[0].bytesused = size + 1;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size + 1);
+
+		/* Short plane or unaligned DMA address is rejected untouched. */
+		vb.planes[0].length = size - 1;
+		vb.planes[0].bytesused = size - 1;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size - 1);
+
+		vb.planes[0].length = size;
+		vb.planes[0].bytesused = size;
+		dva = SZ_16M + 16;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, size);
+
+		/* CAPTURE: valid clears payload to 0; bad data_offset/size/align rejected. */
+		dva = SZ_16M;
+		q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		vb.type = q.type;
+		vb.planes[0].bytesused = 123;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), 0);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, 0U);
+
+		vb.planes[0].bytesused = 123;
+		vb.planes[0].data_offset = 32;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, 123U);
+
+		vb.planes[0].data_offset = 0;
+		vb.planes[0].length = size - 1;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, 123U);
+
+		vb.planes[0].length = size;
+		dva = SZ_16M + 16;
+		KUNIT_EXPECT_EQ(test, aj_prepare_planes(&pix, &vb), -EINVAL);
+		KUNIT_EXPECT_EQ(test, vb.planes[0].bytesused, 123U);
+	}
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -4248,6 +4382,7 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_custom_stride_layout_test),
 	KUNIT_CASE(apple_jpeg_custom_stride_job_test),
 	KUNIT_CASE(apple_jpeg_custom_stride_v4l2_fmt_test),
+	KUNIT_CASE(apple_jpeg_prepare_planes_test),
 	{ }
 };
 
