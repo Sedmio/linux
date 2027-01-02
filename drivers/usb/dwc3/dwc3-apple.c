@@ -2141,6 +2141,9 @@ static enum usb_role dwc3_apple_role_get(struct dwc3_apple *appledwc)
 
 	guard(mutex)(&appledwc->lock);
 
+	if (appledwc->shutting_down)
+		return USB_ROLE_NONE;
+
 	sleep_active = READ_ONCE(appledwc->sleep_phase) != DWC3_APPLE_SLEEP_IDLE;
 	switch (sleep_active && appledwc->sleep_role_pending ? appledwc->sleep_role :
 		appledwc->sleep_stopped ? appledwc->sleep_state : appledwc->state) {
@@ -3248,9 +3251,11 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 		/* A failed cleanup remains visible even when probe cannot be retried. */
 		if (appledwc->core_active || appledwc->reset_pending)
 			dev_err(dev, "Host startup left pending PHY/reset cleanup\n");
+		scoped_guard(mutex, &appledwc->lock)
+			appledwc->shutting_down = true;
+		usb_role_switch_unregister(appledwc->role_sw);
 		if (appledwc->state != DWC3_APPLE_PROBE_PENDING)
 			dwc3_core_remove_no_shutdown(&appledwc->dwc);
-		usb_role_switch_unregister(appledwc->role_sw);
 		return dev_err_probe(dev, ret, "Failed to start host mode\n");
 	}
 
@@ -3264,9 +3269,9 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 
 	dwc3_apple_pm_quiesce(appledwc);
-	guard(mutex)(&appledwc->lock);
-
 	usb_role_switch_unregister(appledwc->role_sw);
+
+	guard(mutex)(&appledwc->lock);
 
 	/*
 	 * If we're still in DWC3_APPLE_PROBE_PENDING we never got any cable connected event and
@@ -3376,6 +3381,7 @@ MODULE_SOFTDEP("pre: xhci_plat_hcd");
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include <linux/pm_domain.h>
+#include <linux/property.h>
 
 struct dwc3_apple_pm_test_ctx {
 	struct dwc3_apple appledwc;
@@ -4169,11 +4175,97 @@ static void dwc3_apple_pre_core_rpm_set_active_fail_test(struct kunit *test)
 }
 #endif
 
+static void dwc3_apple_test_remove_swnode(void *data)
+{
+	fwnode_remove_software_node(data);
+}
+
+static void dwc3_apple_test_put_role_sw(void *data)
+{
+	usb_role_switch_put(data);
+}
+
+/*
+ * Role-switch callbacks acquire sw->lock -> appledwc->lock. dwc3_apple_remove()
+ * must unregister role_sw after quiescing PM and without holding appledwc->lock
+ * so lockdep observes no ABBA inversion and consumers still holding a switch
+ * handle see -EOPNOTSUPP / USB_ROLE_NONE after remove.
+ */
+static void dwc3_apple_remove_role_switch_no_deadlock_test(struct kunit *test)
+{
+	struct dwc3_apple *appledwc;
+	struct platform_device *pdev;
+	struct fwnode_handle *fwnode;
+	struct usb_role_switch *sw;
+
+	fwnode = fwnode_create_software_node(NULL, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fwnode);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dwc3_apple_test_remove_swnode,
+						  fwnode),
+			0);
+
+	pdev = kunit_platform_device_alloc(test, "dwc3-apple-role-remove",
+					   PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	device_set_node(&pdev->dev, fwnode);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, pdev), 0);
+
+	appledwc = kunit_kzalloc(test, sizeof(*appledwc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, appledwc);
+	appledwc->dev = &pdev->dev;
+	appledwc->hw = &dwc3_apple_t8103_hw;
+	appledwc->dwc.dev = &pdev->dev;
+	appledwc->state = DWC3_APPLE_PROBE_PENDING;
+	mutex_init(&appledwc->lock);
+	spin_lock_init(&appledwc->sleep_pm_lock);
+	init_completion(&appledwc->sleep_stop_done);
+	complete_all(&appledwc->sleep_stop_done);
+	INIT_WORK(&appledwc->sleep_stop_work, dwc3_apple_pm_test_stop_work);
+	INIT_DELAYED_WORK(&appledwc->sleep_start_work,
+			  dwc3_apple_pm_test_start_work);
+	INIT_DELAYED_WORK(&appledwc->hub_check, dwc3_apple_pm_test_hub_check);
+	appledwc->sleep_phase = DWC3_APPLE_SLEEP_IDLE;
+	appledwc->pm_nb.notifier_call = dwc3_apple_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&appledwc->pm_nb), 0);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(&pdev->dev,
+						 dwc3_apple_pm_notifier_remove,
+						 appledwc),
+			0);
+	platform_set_drvdata(pdev, &appledwc->dwc);
+
+	KUNIT_ASSERT_EQ(test, dwc3_apple_setup_role_switch(appledwc), 0);
+	sw = usb_role_switch_find_by_fwnode(fwnode);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sw);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  dwc3_apple_test_put_role_sw,
+						  sw),
+			0);
+
+	/* Establish sw->lock -> appledwc->lock ordering for lockdep. */
+	KUNIT_EXPECT_EQ(test, usb_role_switch_set_role(sw, USB_ROLE_NONE), 0);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_NONE);
+
+	/* Must not invert appledwc->lock -> sw->lock under lockdep. */
+	dwc3_apple_remove(pdev);
+	KUNIT_EXPECT_TRUE(test, appledwc->shutting_down);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_set_role(sw, USB_ROLE_HOST),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, usb_role_switch_get_role(sw), USB_ROLE_NONE);
+	KUNIT_EXPECT_NULL(test, usb_role_switch_find_by_fwnode(fwnode));
+
+	device_set_node(&pdev->dev, NULL);
+}
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
 	KUNIT_CASE(dwc3_apple_stale_sleep_stopped_role_test),
 	KUNIT_CASE(dwc3_apple_managed_sleep_phy_wait_test),
+	KUNIT_CASE(dwc3_apple_remove_role_switch_no_deadlock_test),
 #ifdef CONFIG_PM
 	KUNIT_CASE(dwc3_apple_pre_core_rpm_rollback_test),
 	KUNIT_CASE(dwc3_apple_pre_core_rpm_set_active_fail_test),

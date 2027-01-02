@@ -79,10 +79,11 @@ int usb_role_switch_set_role(struct usb_role_switch *sw, enum usb_role role)
 	if (IS_ERR_OR_NULL(sw))
 		return 0;
 
-	if (!sw->registered)
-		return -EOPNOTSUPP;
-
 	mutex_lock(&sw->lock);
+	if (!sw->registered) {
+		mutex_unlock(&sw->lock);
+		return -EOPNOTSUPP;
+	}
 
 	ret = sw->set(sw, role);
 	if (!ret) {
@@ -107,10 +108,14 @@ enum usb_role usb_role_switch_get_role(struct usb_role_switch *sw)
 {
 	enum usb_role role;
 
-	if (IS_ERR_OR_NULL(sw) || !sw->registered)
+	if (IS_ERR_OR_NULL(sw))
 		return USB_ROLE_NONE;
 
 	mutex_lock(&sw->lock);
+	if (!sw->registered) {
+		mutex_unlock(&sw->lock);
+		return USB_ROLE_NONE;
+	}
 
 	if (sw->get)
 		role = sw->get(sw);
@@ -157,6 +162,26 @@ usb_role_switch_is_parent(struct fwnode_handle *fwnode)
 	return dev ? to_role_switch(dev) : ERR_PTR(-EPROBE_DEFER);
 }
 
+static struct usb_role_switch *
+usb_role_switch_take_module(struct usb_role_switch *sw,
+			    struct usb_role_switch *fail_ret)
+{
+	bool ok;
+
+	if (IS_ERR_OR_NULL(sw))
+		return sw;
+
+	mutex_lock(&sw->lock);
+	ok = sw->registered && try_module_get(sw->module);
+	mutex_unlock(&sw->lock);
+	if (!ok) {
+		put_device(&sw->dev);
+		return fail_ret;
+	}
+
+	return sw;
+}
+
 /**
  * usb_role_switch_get - Find USB role switch linked with the caller
  * @dev: The caller device
@@ -173,10 +198,7 @@ struct usb_role_switch *usb_role_switch_get(struct device *dev)
 		sw = device_connection_find_match(dev, "usb-role-switch", NULL,
 						  usb_role_switch_match);
 
-	if (!IS_ERR_OR_NULL(sw))
-		WARN_ON(!try_module_get(sw->module));
-
-	return sw;
+	return usb_role_switch_take_module(sw, ERR_PTR(-ENODEV));
 }
 EXPORT_SYMBOL_GPL(usb_role_switch_get);
 
@@ -195,10 +217,8 @@ struct usb_role_switch *fwnode_usb_role_switch_get(struct fwnode_handle *fwnode)
 	if (!sw)
 		sw = fwnode_connection_find_match(fwnode, "usb-role-switch",
 						  NULL, usb_role_switch_match);
-	if (!IS_ERR_OR_NULL(sw))
-		WARN_ON(!try_module_get(sw->module));
 
-	return sw;
+	return usb_role_switch_take_module(sw, ERR_PTR(-ENODEV));
 }
 EXPORT_SYMBOL_GPL(fwnode_usb_role_switch_get);
 
@@ -234,10 +254,8 @@ usb_role_switch_find_by_fwnode(const struct fwnode_handle *fwnode)
 		return NULL;
 
 	dev = class_find_device_by_fwnode(&role_class, fwnode);
-	if (dev) {
-		sw = to_role_switch(dev);
-		WARN_ON(!try_module_get(sw->module));
-	}
+	if (dev)
+		sw = usb_role_switch_take_module(to_role_switch(dev), NULL);
 
 	return sw;
 }
@@ -366,7 +384,7 @@ usb_role_switch_register(struct device *parent,
 	struct usb_role_switch *sw;
 	int ret;
 
-	if (!desc || !desc->set)
+	if (!parent || !desc || !desc->set)
 		return ERR_PTR(-EINVAL);
 
 	sw = kzalloc_obj(*sw);
@@ -383,7 +401,7 @@ usb_role_switch_register(struct device *parent,
 	sw->set = desc->set;
 	sw->get = desc->get;
 
-	sw->module = parent->driver->owner;
+	sw->module = parent->driver ? parent->driver->owner : NULL;
 	sw->dev.parent = parent;
 	sw->dev.fwnode = desc->fwnode;
 	sw->dev.class = &role_class;
@@ -396,7 +414,9 @@ usb_role_switch_register(struct device *parent,
 
 	ret = device_register(&sw->dev);
 	if (ret) {
+		mutex_lock(&sw->lock);
 		sw->registered = false;
+		mutex_unlock(&sw->lock);
 		put_device(&sw->dev);
 		return ERR_PTR(ret);
 	}
@@ -423,7 +443,9 @@ void usb_role_switch_unregister(struct usb_role_switch *sw)
 {
 	if (IS_ERR_OR_NULL(sw))
 		return;
+	mutex_lock(&sw->lock);
 	sw->registered = false;
+	mutex_unlock(&sw->lock);
 	if (dev_fwnode(&sw->dev))
 		component_del(&sw->dev, &connector_ops);
 	device_unregister(&sw->dev);

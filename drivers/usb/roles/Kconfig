@@ -26,4 +26,15 @@ config USB_ROLES_INTEL_XHCI
 	  To compile the driver as a module, choose M here: the module will
 	  be called intel-xhci-usb-role-switch.
 
+config USB_ROLE_SWITCH_KUNIT_TEST
+	tristate "KUnit tests for USB Role Switch class" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test USB role switch unbind lifetime synchronization, callback
+	  draining during usb_role_switch_unregister(), lookup rejection on
+	  unregistered switches, and driverless parent registration.
+
+	  If unsure, say N.
+
 endif # USB_ROLE_SWITCH
