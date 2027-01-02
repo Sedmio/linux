@@ -624,7 +624,10 @@ void aj_kunit_run_watchdog(struct apple_jpeg *jpeg);
 void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
 				 struct apple_jpeg_ctx **active,
 				 bool *watchdog_pending);
+struct vb2_buffer;
 struct vb2_queue;
+int aj_prepare_planes(const struct v4l2_pix_format_mplane *pix,
+		      struct vb2_buffer *vb);
 struct apple_jpeg_ctx *aj_kunit_alloc_dec_ctx(struct apple_jpeg *jpeg);
 void aj_kunit_free_dec_ctx(struct apple_jpeg_ctx *ctx);
 void aj_kunit_bind_dec_m2m(struct apple_jpeg_ctx *ctx,

@@ -1476,26 +1476,49 @@ static int aj_dec_buf_prepare_out(struct vb2_buffer *vb)
 	return 0;
 }
 
-static int aj_buf_prepare(struct vb2_buffer *vb)
+/*
+ * The job builders program every plane at its base address, so raw OUTPUT data
+ * must start at data_offset 0 and cover the whole plane image. Validate every
+ * plane before changing any payload so a rejected buffer preserves its input.
+ */
+VISIBLE_IF_KUNIT int aj_prepare_planes(const struct v4l2_pix_format_mplane *pix,
+				       struct vb2_buffer *vb)
 {
-	struct apple_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	struct v4l2_pix_format_mplane *pix = aj_q_fmt(ctx, vb->type);
-
-	if (ctx->dec && V4L2_TYPE_IS_OUTPUT(vb->type))
-		return aj_dec_buf_prepare_out(vb);
+	bool output = V4L2_TYPE_IS_OUTPUT(vb->type);
 
 	for (unsigned int i = 0; i < pix->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+		const struct vb2_plane *p = &vb->planes[i];
+		u32 size = pix->plane_fmt[i].sizeimage;
+
+		if (vb2_plane_size(vb, i) < size)
 			return -EINVAL;
 		/* Luma (and so chroma) need 4-byte aligned starts, output 32-byte. */
 		if (vb2_dma_contig_plane_dma_addr(vb, i) & 31)
 			return -EINVAL;
-		if (V4L2_TYPE_IS_OUTPUT(vb->type))
-			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
-		else
+		if (p->data_offset)
+			return -EINVAL;
+		if (output && p->bytesused &&
+		    (p->bytesused < size || p->bytesused > p->length))
+			return -EINVAL;
+	}
+	for (unsigned int i = 0; i < pix->num_planes; i++) {
+		if (!output)
 			vb2_set_plane_payload(vb, i, 0);
+		else if (!vb->planes[i].bytesused)
+			vb2_set_plane_payload(vb, i, pix->plane_fmt[i].sizeimage);
 	}
 	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(aj_prepare_planes);
+
+static int aj_buf_prepare(struct vb2_buffer *vb)
+{
+	struct apple_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (ctx->dec && V4L2_TYPE_IS_OUTPUT(vb->type))
+		return aj_dec_buf_prepare_out(vb);
+
+	return aj_prepare_planes(aj_q_fmt(ctx, vb->type), vb);
 }
 
 static void aj_buf_queue(struct vb2_buffer *vb)
@@ -1627,6 +1650,7 @@ static int aj_init_queue(struct apple_jpeg_ctx *ctx, struct vb2_queue *q, u32 ty
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->lock = &ctx->jpeg->lock;
 	q->dev = ctx->jpeg->dev;
+	q->allow_zero_bytesused = !ctx->dec && V4L2_TYPE_IS_OUTPUT(type);
 	/*
 	 * The decoder also reads from the picture it writes. An imported DMA-BUF
 	 * is mapped for the queue direction only, and the DART faults the read.
